@@ -17,61 +17,25 @@ export async function setDailyNewOverride(
   })
 }
 
-export async function getDailyNewOverride(
-  deckId: string,
-): Promise<number | undefined> {
-  const row = await db.dailyOverrides
-    .where('[date+deckId]')
-    .equals([todayKey(), deckId])
-    .first()
-  return row?.newCardsLimit
-}
-
-export async function countFailedCards(
-  rootDeckId: string,
-  days: number,
-): Promise<{ count: number; againCounts: Map<string, number> }> {
-  const decks = await db.decks.toArray()
+async function failedCardIds(rootDeckId: string, days: number): Promise<string[]> {
+  const now = Date.now()
+  const [decks, logs] = await Promise.all([
+    db.decks.toArray(),
+    db.reviewLogs.where('[rating+source+reviewedAt]')
+      .between([1, 'normal', daysAgoMs(days, new Date(now))], [1, 'normal', now], true, true)
+      .toArray(),
+  ])
   const deckIds = new Set(collectDescendantIds(rootDeckId, decks))
-  const cutoff = daysAgoMs(days)
-
-  const logs = await db.reviewLogs
-    .where('[rating+source+reviewedAt]')
-    .between(
-      [1, 'normal', cutoff],
-      [1, 'normal', Date.now()],
-      true,
-      true,
-    )
-    .toArray()
-
-  const uniqueIds = [...new Set(logs.map((log) => log.cardId))]
-  const cards = await db.cards.bulkGet(uniqueIds)
-  const cardSet = new Set(
-    cards
-      .filter((card): card is Card => card != null)
-      .filter((card) => card.active === 1 && deckIds.has(card.deckId))
-      .map((card) => card.id),
-  )
-
-  const againCounts = new Map<string, number>()
+  const ids = new Set<string>()
   for (const log of logs) {
-    if (!cardSet.has(log.cardId)) continue
-    againCounts.set(log.cardId, (againCounts.get(log.cardId) ?? 0) + 1)
+    if (!log.deckId || deckIds.has(log.deckId)) ids.add(log.cardId)
   }
-
-  return { count: againCounts.size, againCounts }
+  const cards = await db.cards.bulkGet([...ids])
+  return cards.flatMap(card => card?.active === 1 && deckIds.has(card.deckId) ? [card.id] : [])
 }
 
-async function buildFailedCardsQueue(
-  rootDeckId: string,
-  days: number,
-): Promise<Card[]> {
-  const { againCounts } = await countFailedCards(rootDeckId, days)
-  const ids = [...againCounts.keys()]
-  if (ids.length === 0) return []
-  const cards = await db.cards.bulkGet(ids)
-  return cards.filter((c): c is Card => c != null)
+export async function countFailedCards(rootDeckId: string, days: number): Promise<number> {
+  return (await failedCardIds(rootDeckId, days)).length
 }
 
 function customQueueKey(deckId: string): string {
@@ -87,19 +51,14 @@ export async function loadCustomQueue(deckId: string): Promise<Card[]> {
   const ids: string[] = raw ? (JSON.parse(raw) as string[]) : []
   if (ids.length === 0) return []
   const cards = await db.cards.bulkGet(ids)
-  return cards.filter((card): card is Card => card != null)
+  return cards.filter((card): card is Card => card?.active === 1)
 }
 
 export async function beginFailedReview(
   rootDeckId: string,
   days: number,
-): Promise<Card[]> {
-  const cards = await buildFailedCardsQueue(rootDeckId, days)
-  saveCustomQueue(
-    rootDeckId,
-    cards.map((card) => card.id),
-  )
-  return cards
+): Promise<void> {
+  saveCustomQueue(rootDeckId, await failedCardIds(rootDeckId, days))
 }
 
 export async function recordCustomReview(

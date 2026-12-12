@@ -9,40 +9,18 @@ import {
 export async function lookupMediaByFilenames(
   names: string[],
 ): Promise<MediaFile[]> {
-  const unique = [...new Set(names.filter(Boolean))]
-  if (unique.length === 0) return []
+  const query = [...new Set(names)].filter(name => name && !isKnownMissingName(name))
+  if (!query.length) return []
 
-  const skip = unique.filter((name) => isKnownMissingName(name))
-  const query = unique.filter((name) => !isKnownMissingName(name))
-  if (query.length === 0) {
-    rememberMissingNames(skip)
-    return []
-  }
+  const rows = await db.media.where('filename').anyOf(query).toArray()
+  const exact = new Set(rows.map(row => row.filename))
+  const unresolved = query.filter(name => !exact.has(name))
+  if (!unresolved.length) return rows
 
-  let rows = await db.media.where('filename').anyOf(query).toArray()
-  const foundExact = new Set(rows.map((row) => row.filename))
-  const unresolved = query.filter((name) => !foundExact.has(name))
-  const needLower = [
-    ...new Set(
-      unresolved
-        .map(mediaFilenameLower)
-        .filter((lower) => !rows.some((row) => mediaFilenameLower(row.filename) === lower)),
-    ),
-  ]
-
-  if (needLower.length > 0) {
-    const extras = await db.media.where('filenameLower').anyOf(needLower).toArray()
-    rows = rows.concat(extras)
-  }
-
-  const missing: string[] = []
-  for (const name of unique) {
-    const lower = mediaFilenameLower(name)
-    const hit = rows.some(
-      (row) => row.filename === name || mediaFilenameLower(row.filename) === lower,
-    )
-    if (!hit) missing.push(name)
-  }
-  rememberMissingNames(missing)
-  return rows
+  // Another request in the batch can be an exact match for just one variant.
+  const lower = [...new Set(unresolved.map(mediaFilenameLower))]
+  const variants = await db.media.where('filenameLower').anyOf(lower).toArray()
+  const found = new Set(variants.map(row => mediaFilenameLower(row.filename)))
+  rememberMissingNames(lower.filter(name => !found.has(name)))
+  return rows.concat(variants.filter(row => !exact.has(row.filename)))
 }

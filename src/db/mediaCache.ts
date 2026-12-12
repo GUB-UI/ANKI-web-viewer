@@ -40,10 +40,6 @@ export function isKnownMissingName(name: string): boolean {
   return missingLower.has(mediaFilenameLower(name))
 }
 
-export function forgetMissingName(name: string): void {
-  missingLower.delete(mediaFilenameLower(name))
-}
-
 /** Exact filename wins; case-insensitive ties pick the smallest id. */
 export function pickMediaRow(
   rows: MediaFile[],
@@ -79,11 +75,11 @@ export function retainMedia(
 ): {
   urls: Map<string, string>
   blobs: Map<string, Blob>
-  ids: string[]
+  ids: Map<string, string>
 } {
   const urls = new Map<string, string>()
   const blobs = new Map<string, Blob>()
-  const ids: string[] = []
+  const ids = new Map<string, string>()
 
   for (const name of requested) {
     const row = pickMediaRow(rows, name)
@@ -101,22 +97,14 @@ export function retainMedia(
       byId.set(row.id, entry)
     }
     entry.refs += 1
-    ids.push(row.id)
-    const keys = new Set([
-      name,
-      row.filename,
-      mediaFilenameLower(name),
-      mediaFilenameLower(row.filename),
-    ])
-    for (const key of keys) {
-      urls.set(key, entry.url)
-      blobs.set(key, entry.blob)
-    }
+    ids.set(name, row.id)
+    urls.set(name, entry.url)
+    blobs.set(name, entry.blob)
   }
   return { urls, blobs, ids }
 }
 
-export function releaseMedia(ids: string[]): void {
+export function releaseMedia(ids: Iterable<string>): void {
   for (const id of ids) {
     const entry = byId.get(id)
     if (!entry) continue

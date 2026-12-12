@@ -27,7 +27,7 @@ interface PackageInternals {
 
 let configured = false
 
-export async function openModernApkg(file: Blob): Promise<ModernAnkiSource> {
+export async function openModernApkg(bytes: Uint8Array): Promise<ModernAnkiSource> {
   const module = await import('srs-converter')
   if (!configured) {
     module.configureSqlJs({ locateFile: () => sqlWasmUrl })
@@ -35,7 +35,7 @@ export async function openModernApkg(file: Blob): Promise<ModernAnkiSource> {
   }
 
   const result = await module.AnkiPackage.fromAnkiExport(
-    new Uint8Array(await file.arrayBuffer()),
+    bytes,
     { errorHandling: 'best-effort' },
   )
   if (!result.data || result.status === 'failure') {

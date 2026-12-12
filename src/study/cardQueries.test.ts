@@ -1,6 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { assert, beforeEach, describe, expect, it } from 'vitest'
 import { db } from '../db/database'
 import type { Card, Deck, Note } from '../db/schema'
+import { answerCard } from './review'
+import { buildStudyQueue, snapshotHomeState } from './queue'
 import {
   countActiveNewByDeck,
   fetchDueCardsByDeck,
@@ -100,4 +102,36 @@ describe('indexed card queries', () => {
     )
     expect(counts.get(deck.id)?.learning).toBe(1)
   })
+})
+
+it('keeps the parent queue in deck order within nested daily limits', async () => {
+  await db.decks.update(deck.id, { newCardsPerDay: 3 })
+  await db.decks.bulkPut([
+    { ...deck, id: 'a', parentId: deck.id, path: 'Large::A', newCardsPerDay: 1 },
+    { ...deck, id: 'b', parentId: deck.id, path: 'Large::B', order: 1 },
+    { ...deck, id: 'aa', parentId: 'a', path: 'Large::A::A' },
+  ])
+  await db.cards.bulkPut(['b', 'aa', 'a', 'b', 'b'].map((deckId, i) =>
+    makeCard(i, { deckId, state: 'new' }),
+  ))
+  const { cards } = await buildStudyQueue(deck.id)
+  expect(cards.map(c => c.id)).toEqual(['c2', 'c0', 'c3'])
+  const { counts } = await snapshotHomeState()
+  expect(counts.get(deck.id)?.new).toBe(cards.length)
+  expect(counts.get('a')?.new).toBe(1)
+  expect(counts.get('aa')?.new).toBe(1)
+})
+
+it('does not overwrite a newer answer or resurrect a deleted card', async () => {
+  const card = makeCard(22, { state: 'new', reps: 0 })
+  await db.cards.put(card)
+  const updated = await answerCard(card, 3, 'normal')
+  assert.isNotNull(updated)
+  await expect(answerCard(card, 1, 'normal')).resolves.toBeNull()
+  expect(await db.cards.get(card.id)).toEqual(updated)
+  await db.cards.delete(card.id)
+  await expect(answerCard(updated, 3, 'normal')).resolves.toBeNull()
+  await expect(answerCard(updated, 3, 'custom')).resolves.toBeNull()
+  expect(await db.cards.count()).toBe(0)
+  expect(await db.reviewLogs.count()).toBe(1)
 })

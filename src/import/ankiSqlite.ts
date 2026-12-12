@@ -97,9 +97,6 @@ export function parseDecks(decksJson: string): Map<string, AnkiDeckInfo> {
   >
   const map = new Map<string, AnkiDeckInfo>()
   for (const [id, d] of Object.entries(raw)) {
-    if (d.name === 'Default' && Object.keys(raw).length > 1 && id === '1') {
-      // keep Default; may be empty
-    }
     map.set(String(id), {
       id: String(d.id ?? id),
       name: d.name,

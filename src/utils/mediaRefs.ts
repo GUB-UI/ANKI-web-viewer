@@ -11,7 +11,10 @@ function addLocalName(names: Set<string>, candidate: string): void {
   ) {
     return
   }
-  names.add(value.split(/[?#]/)[0]!)
+  const raw = value.split(/[?#]/)[0]!
+  if (raw) names.add(raw)
+  const decoded = normalizeMediaName(value)
+  if (decoded) names.add(decoded)
 }
 
 export function extractMediaFilenames(html: string): string[] {

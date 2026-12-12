@@ -1,10 +1,10 @@
 import { addDays, startOfDay, startOfWeek } from 'date-fns'
-import { isMatureInterval } from '../db/reviewFields'
+import { capDurationMs, isMatureInterval } from '../db/reviewFields'
 import type { Card, ReviewLog } from '../db/schema'
 import { cardRetrievability } from '../scheduler/fsrs'
 import { todayKey } from '../utils/dates'
 import { buttonGroup, dailyLoadContribution, reviewKind } from './classify'
-import { dayOffset, rangeWindow } from './range'
+import { addLocalDays, dayOffset, localDay, rangeWindow, type RangeWindow } from './range'
 import type {
   ButtonRow,
   ButtonStats,
@@ -52,46 +52,36 @@ function addKind(bucket: StackedBucket, kind: ReviewKind, amount: number) {
 }
 
 export function firstReviewsPerDay(logs: ReviewLog[]): ReviewLog[] {
-  const sorted = [...logs].sort((a, b) => a.reviewedAt - b.reviewedAt)
-  const seen = new Set<string>()
-  const first: ReviewLog[] = []
-  for (const log of sorted) {
+  const first = new Map<string, ReviewLog>()
+  for (const log of logs) {
     if (log.source !== 'normal') continue
-    const key = `${log.cardId}:${todayKey(new Date(log.reviewedAt))}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    first.push(log)
+    const key = `${log.cardId}:${localDay(log.reviewedAt)}`
+    const previous = first.get(key)
+    if (!previous || log.reviewedAt < previous.reviewedAt) first.set(key, log)
   }
-  return first
+  return [...first.values()]
 }
 
-function stackedSeries(
-  logs: ReviewLog[],
-  start: number,
-  end: number,
-  chunkDays: number,
-  value: (log: ReviewLog) => number,
-): StackedSeries {
-  if (end <= start) return { buckets: [], cumulative: [] }
-  const span = Math.max(1, Math.ceil((end - start) / (chunkDays * 86_400_000)))
-  const buckets: StackedBucket[] = []
-  for (let i = 0; i < span; i++) {
-    buckets.push({ key: String(i), ...EMPTY_STACK })
-  }
-  for (const log of logs) {
-    if (log.reviewedAt < start || log.reviewedAt > end) continue
-    const index = Math.min(
-      buckets.length - 1,
-      Math.max(0, Math.floor((log.reviewedAt - start) / (chunkDays * 86_400_000))),
-    )
-    addKind(buckets[index]!, reviewKind(log), value(log))
-  }
+function series(buckets: StackedBucket[]): StackedSeries {
   let running = 0
-  const cumulative = buckets.map((bucket) => {
-    running += bucket.total
-    return running
-  })
+  const cumulative = buckets.map(bucket => (running += bucket.total))
   return { buckets, cumulative }
+}
+
+function reviewSeries(logs: ReviewLog[], window: RangeWindow) {
+  const end = localDay(window.end)
+  const length = Math.floor((end - localDay(window.start)) / window.chunkDays) + 1
+  const buckets = () => Array.from({ length }, (_, i) => ({ key: String(i), ...EMPTY_STACK }))
+  const counts = buckets()
+  const times = buckets()
+  for (const log of logs) {
+    const age = end - localDay(log.reviewedAt)
+    const index = length - 1 - Math.floor(age / window.chunkDays)
+    const kind = reviewKind(log)
+    addKind(counts[index]!, kind, 1)
+    addKind(times[index]!, kind, (capDurationMs(log.durationMs) ?? 0) / 1000)
+  }
+  return { reviews: series(counts), reviewTime: series(times) }
 }
 
 function buildToday(logs: ReviewLog[], cards: Card[], now: Date): TodayStats {
@@ -101,7 +91,7 @@ function buildToday(logs: ReviewLog[], cards: Card[], now: Date): TodayStats {
   const counts = { learn: 0, review: 0, relearn: 0, extra: 0 }
   let durationMs = 0
   for (const log of todayLogs) {
-    durationMs += log.durationMs ?? 0
+    durationMs += capDurationMs(log.durationMs) ?? 0
     const kind = reviewKind(log)
     if (kind === 'extra') counts.extra += 1
     else if (kind === 'relearn') counts.relearn += 1
@@ -165,27 +155,26 @@ function buildCalendar(logs: ReviewLog[], range: StatsRange, now: Date): Calenda
       : startOfDay(new Date(Math.max(window.start, addDays(now, -364).getTime())))
   const begin = startOfWeek(from, { weekStartsOn: 0 })
   const end = startOfDay(now)
-  const counts = new Map<string, number>()
+  const counts = new Map<number, number>()
   for (const log of logs) {
-    const key = todayKey(new Date(log.reviewedAt))
+    if (log.reviewedAt < begin.getTime()) continue
+    const key = localDay(log.reviewedAt)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   const weeks: CalendarStats['weeks'] = []
   let cursor = begin
   let week: CalendarStats['weeks'][number] = []
-  while (cursor.getTime() <= end.getTime() + 6 * 86_400_000) {
+  while (cursor <= end || week.length > 0) {
     week.push({
       date: todayKey(cursor),
-      count: counts.get(todayKey(cursor)) ?? 0,
+      count: counts.get(localDay(cursor.getTime())) ?? 0,
     })
     if (week.length === 7) {
       weeks.push(week)
       week = []
     }
     cursor = addDays(cursor, 1)
-    if (weeks.length >= 53) break
   }
-  if (week.length > 0) weeks.push(week)
   return { weeks }
 }
 
@@ -394,15 +383,17 @@ function retentionRow(
 
 export function buildRetention(logs: ReviewLog[], now: Date): RetentionRow[] {
   const first = firstReviewsPerDay(logs)
-  const start = startOfDay(now).getTime()
-  const inRange = (from: number, to: number) =>
-    first.filter((log) => log.reviewedAt >= from && log.reviewedAt < to)
+  const since = (days: number) => {
+    const start = addLocalDays(now, -days).getTime()
+    return first.filter(log => log.reviewedAt >= start)
+  }
+  const today = startOfDay(now).getTime()
   return [
-    retentionRow('today', '今日', inRange(start, start + 86_400_000)),
-    retentionRow('yesterday', '昨日', inRange(start - 86_400_000, start)),
-    retentionRow('week', '1週間', inRange(start - 7 * 86_400_000, start + 86_400_000)),
-    retentionRow('month', '1ヶ月', inRange(start - 30 * 86_400_000, start + 86_400_000)),
-    retentionRow('year', '1年', inRange(start - 365 * 86_400_000, start + 86_400_000)),
+    retentionRow('today', '今日', since(0)),
+    retentionRow('yesterday', '昨日', since(1).filter(log => log.reviewedAt < today)),
+    retentionRow('week', '1週間', since(6)),
+    retentionRow('month', '1ヶ月', since(30)),
+    retentionRow('year', '1年', since(364)),
     retentionRow('all', 'すべて', first),
   ]
 }
@@ -415,30 +406,22 @@ export function assembleStats(input: {
   now?: Date
 }): StatsSnapshot {
   const now = input.now ?? new Date()
-  const window = { ...rangeWindow(input.range, now) }
-  if (input.range === 'all') {
-    const times = input.logs.map((log) => log.reviewedAt)
-    window.start = times.length
-      ? Math.min(...times)
-      : now.getTime() - 365 * 86_400_000
-  }
+  const window = rangeWindow(input.range, now)
   const rangedLogs = input.logs.filter(
-    (log) => log.reviewedAt >= window.start && log.reviewedAt <= window.end,
+    log => log.reviewedAt >= window.start && log.reviewedAt <= window.end,
   )
+  if (input.range === 'all') {
+    window.start = rangedLogs.length
+      ? rangedLogs.reduce((first, log) => Math.min(first, log.reviewedAt), window.end)
+      : addDays(now, -364).getTime()
+  }
   return {
     title: input.title,
     range: input.range,
-    today: buildToday(input.logs, input.cards, now),
+    today: buildToday(rangedLogs, input.cards, now),
     futureDue: buildFutureDue(input.cards, window.horizonDays, now),
-    calendar: buildCalendar(input.logs, input.range, now),
-    reviews: stackedSeries(rangedLogs, window.start, window.end, window.chunkDays, () => 1),
-    reviewTime: stackedSeries(
-      rangedLogs,
-      window.start,
-      window.end,
-      window.chunkDays,
-      (log) => (log.durationMs ?? 0) / 1000,
-    ),
+    calendar: buildCalendar(rangedLogs, input.range, now),
+    ...reviewSeries(rangedLogs, window),
     cardCounts: buildCardCounts(input.cards),
     intervals: intervalHistogram(input.cards, window.horizonDays),
     stability: stabilityHistogram(input.cards),
@@ -446,8 +429,8 @@ export function assembleStats(input: {
     retrievability: retrievabilityStats(input.cards, now),
     hourly: hourlyBreakdown(rangedLogs),
     buttons: buildButtons(rangedLogs),
-    retention: buildRetention(input.logs, now),
-    hasDuration: input.logs.some((log) => (log.durationMs ?? 0) > 0),
+    retention: buildRetention(rangedLogs, now),
+    hasDuration: rangedLogs.some((log) => (log.durationMs ?? 0) > 0),
   }
 }
 

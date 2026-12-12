@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { extractMediaFilenames } from './mediaRefs'
 import type { Card, Note } from '../db/schema'
 import {
   htmlToPlainText,
   renderCardContent,
+  rewriteMediaUrls,
   stripLeadingRule,
   stripRepeatedFront,
 } from './cardRender'
@@ -132,5 +134,32 @@ describe('renderCardContent', () => {
     expect(rendered.backHtml).toBe('ある程度')
     expect(rendered.frontSounds).toEqual(['front.mp3'])
     expect(rendered.backSounds).toEqual(['back.mp3'])
+  })
+})
+
+describe('answer integrity', () => {
+  it('keeps meaningful plain text prefixes even with spaces', () => {
+    expect(stripRepeatedFront('a', 'apple')).toBe('apple')
+    expect(stripRepeatedFront('東京', '東京都')).toBe('東京都')
+    expect(stripRepeatedFront('New', 'New York')).toBe('New York')
+  })
+
+  it('keeps forward and reverse cards distinct without imported templates', () => {
+    const card: Card = {
+      ...makeCard('', ''),
+      front: undefined,
+      back: undefined,
+      cardType: 'basic-reverse',
+    }
+    expect(renderCardContent(card, makeNote(), '').frontHtml).toBe('extent')
+    card.templateOrd = 1
+    expect(renderCardContent(card, makeNote(), '').frontHtml).toBe('ある程度')
+  })
+
+  it('resolves encoded and unquoted local images', () => {
+    const html = '<img src=one%20two.png>'
+    expect(extractMediaFilenames(html)).toContain('one two.png')
+    const urls = new Map([['one two.png', 'blob:picture']])
+    expect(rewriteMediaUrls(html, urls)).toBe('<img src="blob:picture">')
   })
 })

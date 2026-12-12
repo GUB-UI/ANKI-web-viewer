@@ -12,16 +12,17 @@ export async function answerCard(
   durationMs?: number,
 ): Promise<Card | null> {
   const duration = capDurationMs(durationMs)
-  if (source === 'custom') {
-    await recordCustomReview(card.id, card.deckId, rating, duration)
-    return card
-  }
-
   return db.transaction('rw', db.cards, db.reviewLogs, async () => {
+    // Another tab may have reviewed or deleted this card while it was visible.
     const current = await db.cards.get(card.id)
+    if (!current?.active || current.deckId !== card.deckId || current.noteId !== card.noteId) {
+      return null
+    }
+    if (source === 'custom') {
+      await recordCustomReview(current.id, current.deckId, rating, duration)
+      return current
+    }
     if (
-      !current ||
-      !current.active ||
       current.reps !== card.reps ||
       current.lastReview !== card.lastReview ||
       current.due !== card.due ||
@@ -30,14 +31,15 @@ export async function answerCard(
       return null
     }
 
-    const { next, scheduledDays, elapsedDays } = scheduleCard(current, rating)
+    const now = new Date()
+    const { next, scheduledDays, elapsedDays } = scheduleCard(current, rating, now)
     const updated = { ...current, ...next }
     await db.cards.put(updated)
     await db.reviewLogs.add({
       id: createId('rev'),
       cardId: card.id,
       deckId: current.deckId,
-      reviewedAt: Date.now(),
+      reviewedAt: now.getTime(),
       rating,
       source: 'normal',
       scheduledDays,

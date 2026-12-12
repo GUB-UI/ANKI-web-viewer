@@ -13,17 +13,22 @@ export interface RangeWindow {
 export function rangeWindow(range: StatsRange, now = new Date()): RangeWindow {
   const end = now.getTime()
   if (range === 'month') {
-    return { start: end - 31 * DAY_MS, end, chunkDays: 1, horizonDays: 31 }
+    return { start: addLocalDays(now, -30).getTime(), end, chunkDays: 1, horizonDays: 31 }
   }
   if (range === 'year') {
-    return { start: end - 365 * DAY_MS, end, chunkDays: 7, horizonDays: 365 }
+    return { start: addLocalDays(now, -364).getTime(), end, chunkDays: 7, horizonDays: 365 }
   }
   return { start: 0, end, chunkDays: 30, horizonDays: 365 }
 }
 
+/** A calendar day number remains consecutive across daylight-saving changes. */
+export function localDay(at: number): number {
+  const offset = new Date(at).getTimezoneOffset() * 60_000
+  return Math.floor((at - offset) / DAY_MS)
+}
+
 export function dayOffset(at: number, from: Date): number {
-  const start = startOfDay(from).getTime()
-  return Math.floor((startOfDay(new Date(at)).getTime() - start) / DAY_MS)
+  return localDay(at) - localDay(from.getTime())
 }
 
 export function addLocalDays(from: Date, days: number): Date {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { downloadBlob, exportBackup } from '../backup/exportBackup'
+import { downloadBlob } from '../utils/downloadBlob'
+import { exportBackup } from '../backup/exportBackup'
 import { restoreBackup } from '../backup/importBackup'
 import {
   isShareGestureError,
@@ -22,6 +23,7 @@ export function SettingsPage() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [canReopenShare, setCanReopenShare] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [restoreFile, setRestoreFile] = useState<File | null>(null)
 
   useEffect(() => {
@@ -29,12 +31,14 @@ export function SettingsPage() {
   }, [])
 
   async function patch(partial: Partial<AppSettings>) {
-    await db.settings.update('settings', partial)
     if (partial.newCardsPerDay != null) {
-      const decks = await db.decks.toArray()
-      await db.decks.bulkPut(
-        decks.map((d) => ({ ...d, newCardsPerDay: partial.newCardsPerDay! })),
-      )
+      const newCardsPerDay = partial.newCardsPerDay
+      await db.transaction('rw', db.settings, db.decks, async () => {
+        await db.settings.update('settings', partial)
+        await db.decks.toCollection().modify({ newCardsPerDay })
+      })
+    } else {
+      await db.settings.update('settings', partial)
     }
     if (partial.audioVolume != null) setAudioVolume(partial.audioVolume)
     setSettings((s) => (s ? { ...s, ...partial } : s))
@@ -143,6 +147,8 @@ export function SettingsPage() {
     setMessage('')
     try {
       await restoreBackup(file)
+      preparedShare.current = null
+      setCanReopenShare(false)
       const restored = await ensureSettings()
       setSettings(restored)
       await updateTheme(restored.theme)
@@ -156,12 +162,21 @@ export function SettingsPage() {
   }
 
   async function onDelete() {
-    if (!confirm('すべての学習データ・メディア・履歴を削除します。よろしいですか？')) {
-      return
+    setBusy(true)
+    setMessage('')
+    try {
+      await clearAllData()
+      preparedShare.current = null
+      setCanReopenShare(false)
+      const defaults = await ensureSettings()
+      setSettings(defaults)
+      await updateTheme(defaults.theme)
+      setMessage('データを削除しました。')
+    } catch {
+      setMessage('データの削除中にエラーが発生しました。')
+    } finally {
+      setBusy(false)
     }
-    await clearAllData()
-    setSettings(await ensureSettings())
-    setMessage('データを削除しました。')
   }
 
   if (!settings) {
@@ -341,7 +356,7 @@ export function SettingsPage() {
             type="button"
             className="btn btn-danger btn-block"
             disabled={busy}
-            onClick={onDelete}
+            onClick={() => setConfirmingDelete(true)}
           >
             データ削除
           </button>
@@ -353,6 +368,14 @@ export function SettingsPage() {
         )}
       </section>
 
+      {confirmingDelete && (
+        <ActionSheet
+          title="すべてのデータを削除"
+          message="全デッキ、メディア、学習履歴を削除し、設定を初期化します。元に戻せません。"
+          actions={[{ label: 'すべて削除する', danger: true, onClick: () => void onDelete() }]}
+          onClose={() => setConfirmingDelete(false)}
+        />
+      )}
       {restoreFile && (
         <ActionSheet
           title="バックアップから復元"

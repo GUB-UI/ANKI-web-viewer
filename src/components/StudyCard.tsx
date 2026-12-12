@@ -127,8 +127,8 @@ export function StudyCardView({
     [rendered.frontHtml, urlMap],
   )
   const back = useMemo(
-    () => sanitizeCardHtml(rewriteMediaUrls(rendered.backHtml, urlMap)),
-    [rendered.backHtml, urlMap],
+    () => showAnswer ? sanitizeCardHtml(rewriteMediaUrls(rendered.backHtml, urlMap)) : '',
+    [showAnswer, rendered.backHtml, urlMap],
   )
 
   const frontSounds = useMemo(
@@ -146,23 +146,15 @@ export function StudyCardView({
   )
 
   const answerExtraNames = useMemo(
-    () => extraAnswerSounds(rendered.frontSounds, rendered.backSounds),
-    [rendered.frontSounds, rendered.backSounds],
+    () => frontSounds.status === 'ready'
+      ? extraAnswerSounds(rendered.frontSounds, rendered.backSounds)
+      : [],
+    [frontSounds.status, rendered.frontSounds, rendered.backSounds],
   )
   const answerExtraSounds = useMemo(
     () => resolveSounds(answerExtraNames, blobMap, idMap, mediaReady),
     [answerExtraNames, blobMap, idMap, mediaReady],
   )
-
-  const questionPlayKey =
-    questionSounds.status === 'ready'
-      ? `q:${rendered.frontSounds.join('|')}:${rendered.backSounds.join('|')}:${questionSounds.blobs.length}`
-      : questionSounds.status
-
-  const answerPlayKey =
-    answerExtraSounds.status === 'ready'
-      ? `a:${answerExtraNames.join('|')}:${answerExtraSounds.blobs.length}`
-      : answerExtraSounds.status
 
   const [offsetX, setOffsetX] = useState(0)
   const [swiping, setSwiping] = useState(false)
@@ -177,6 +169,7 @@ export function StudyCardView({
   const playedBack = useRef(false)
   const busyRef = useRef(false)
   const freezeTimerRef = useRef<number | null>(null)
+  const swipeTimer = useRef<number | null>(null)
 
   function startRatingFreeze() {
     setRatingFrozen(true)
@@ -187,38 +180,15 @@ export function StudyCardView({
     }, RATING_FREEZE_MS)
   }
 
+  // StudySession mounts a new view for every card presentation.
   useEffect(() => {
-    playedQuestion.current = false
-    playedBack.current = false
-    busyRef.current = false
-    setOffsetX(0)
-    setSwiping(false)
-    setFlying(null)
-    setRatingFrozen(false)
-    if (freezeTimerRef.current != null) {
-      window.clearTimeout(freezeTimerRef.current)
-      freezeTimerRef.current = null
-    }
-    offsetRef.current = 0
-    if (moveRaf.current != null) {
-      cancelAnimationFrame(moveRaf.current)
-      moveRaf.current = null
-    }
-    shownAtRef.current = Date.now()
     stopAudioPlayback()
-  }, [
-    rendered.frontHtml,
-    rendered.backHtml,
-    rendered.frontSounds,
-    rendered.backSounds,
-  ])
-
-  useEffect(
-    () => () => {
+    return () => {
       if (freezeTimerRef.current != null) window.clearTimeout(freezeTimerRef.current)
-    },
-    [],
-  )
+      if (swipeTimer.current != null) window.clearTimeout(swipeTimer.current)
+      if (moveRaf.current != null) cancelAnimationFrame(moveRaf.current)
+    }
+  }, [])
 
   // Play as soon as the front face is up and media is ready — never after flip.
   // Do not stop() in cleanup: StrictMode / object-identity reruns were killing
@@ -248,12 +218,12 @@ export function StudyCardView({
     return () => {
       signal.cancelled = true
     }
-  }, [questionPlayKey, showAnswer, questionSounds])
+  }, [showAnswer, questionSounds])
 
   // Only files that were not already used as question audio.
   useEffect(() => {
     if (!showAnswer || playedBack.current) return
-    if (answerExtraSounds.status === 'loading') return
+    if (!mediaReady || answerExtraSounds.status === 'loading') return
     if (
       answerExtraSounds.status === 'empty' ||
       answerExtraSounds.status === 'missing'
@@ -270,7 +240,7 @@ export function StudyCardView({
     return () => {
       signal.cancelled = true
     }
-  }, [answerPlayKey, showAnswer, answerExtraSounds])
+  }, [showAnswer, answerExtraSounds, mediaReady])
 
   useEffect(() => {
     if (!autoFlipEnabled || showAnswer || flying) {
@@ -320,7 +290,7 @@ export function StudyCardView({
   }, [autoFlipEnabled, autoFlipSeconds, showAnswer, flying, onReveal, rendered])
 
   function onPointerDown(e: React.PointerEvent) {
-    if (!showAnswer || !swipeEnabled || flying || busyRef.current || ratingFrozen) return
+    if (!showAnswer || !swipeEnabled || flying || busyRef.current || answering || ratingFrozen) return
     startX.current = e.clientX
     setSwiping(true)
     ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
@@ -357,9 +327,8 @@ export function StudyCardView({
     setFlying(direction)
     setOffsetX(direction === 'right' ? FLY_PX : -FLY_PX)
     void unlockAudio()
-    window.setTimeout(() => {
-      onRate(rating, Date.now() - shownAtRef.current)
-    }, 220)
+    const duration = Date.now() - shownAtRef.current
+    swipeTimer.current = window.setTimeout(() => onRate(rating, duration), 220)
   }
 
   function onPointerUp() {
@@ -381,7 +350,8 @@ export function StudyCardView({
   }
 
   function rate(rating: RatingValue) {
-    if (busyRef.current || flying || answering || ratingFrozen) return
+    if (busyRef.current || flying || swiping || answering || ratingFrozen) return
+    busyRef.current = true
     void unlockAudio()
     onRate(rating, Date.now() - shownAtRef.current)
   }

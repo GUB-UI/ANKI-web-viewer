@@ -56,7 +56,6 @@ export function NumberStepper({
           }
           onChange(clamp(Number(digits), min, max))
         }}
-        onBlur={() => onChange(safe)}
       />
       <button
         type="button"
