@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import JSZip from 'jszip'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -57,6 +59,12 @@ test.describe('Kioku MVP smoke', () => {
     const failedLabel = page.locator('p', { hasText: '対象' })
     await expect(failedLabel).toContainText(/[1-9]/)
 
+    // Changing the review range must not reset the unsaved daily limit.
+    await page.locator('#new-limit').fill('42')
+    await page.locator('#failed-days').fill('1')
+    await expect(failedLabel).toContainText('0 cards')
+    await expect(page.locator('#new-limit')).toHaveValue('42')
+    await page.locator('#failed-days').fill('7')
     await page.getByRole('button', { name: '復習する' }).click()
     await expect(page.getByRole('heading', { name: '補強復習' })).toBeVisible()
     await page.getByRole('button', { name: '答えを見る' }).click()
@@ -86,6 +94,29 @@ test.describe('Kioku MVP smoke', () => {
     await page.getByRole('button', { name: 'キャンセル' }).click()
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.getByText('復元が完了しました。')).toHaveCount(0)
+  })
+
+  test('records a backup only after a cancelled share is retried successfully', async ({ page }) => {
+    await page.addInitScript(() => {
+      let attempts = 0
+      Object.defineProperty(navigator, 'canShare', { value: () => true })
+      Object.defineProperty(navigator, 'share', {
+        value: async () => {
+          if (++attempts === 1) throw new DOMException('cancel', 'AbortError')
+        },
+      })
+    })
+    await page.goto('./')
+    await page.getByRole('link', { name: '設定' }).click()
+    const timestamp = page.locator('p').filter({ hasText: '最終バックアップ' })
+    await page.getByRole('button', { name: 'iCloudで共有' }).click()
+    await expect(page.locator('p[role="status"]')).toContainText('キャンセル')
+    await expect(timestamp).toContainText('未作成')
+
+    await page.getByRole('button', { name: '共有シートを開く' }).click()
+    await expect(page.locator('p[role="status"]')).toContainText('共有しました')
+    await page.reload()
+    await expect(timestamp).toContainText(/\d{4}\/\d{2}\/\d{2}/)
   })
 
   test('deletes a deck after confirmation and keeps it when cancelled', async ({
@@ -139,6 +170,13 @@ test.describe('Kioku MVP smoke', () => {
     await page.getByRole('link', { name: 'インポート' }).click()
     await page.locator('input[type="file"]').setInputFiles(apkg)
     await expect(page.getByText('Import完了')).toBeVisible({ timeout: 30000 })
+    await page.getByRole('button', { name: 'デッキを見る' }).click()
+    await page.getByRole('button', { name: 'メニュー' }).first().click()
+    await page.getByRole('button', { name: '学習開始' }).click()
+    await expect(page.getByRole('button', { name: '答えを見る' })).toBeVisible()
+    await page.getByRole('link', { name: '戻る' }).click()
+    await page.getByRole('link', { name: '設定' }).click()
+    await expect(page.getByRole('button', { name: 'バックアップを書き出す' })).toBeVisible()
   })
 
   test('auto-flips after the configured countdown', async ({ page }) => {
@@ -190,4 +228,40 @@ test.describe('Kioku MVP smoke', () => {
     await page.getByRole('link', { name: '統計' }).click()
     await expect(page.getByText(/[1-9]\s*回/)).toBeVisible()
   })
+})
+
+test('backs up replaced media, resets with confirmation, and restores the archive', async ({ page }) => {
+  await page.goto('./')
+  const pkg = await JSZip.loadAsync(await readFile(apkg))
+  for (const version of ['old', 'new']) {
+    pkg.file('media', JSON.stringify({ 0: 'voice.mp3', 1: 'voice.mp3' }))
+    pkg.file('0', 'duplicate')
+    pkg.file('1', version)
+    await page.getByRole('link', { name: 'インポート' }).click()
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'media.apkg',
+      mimeType: 'application/zip',
+      buffer: await pkg.generateAsync({ type: 'nodebuffer' }),
+    })
+    await page.getByRole('button', { name: 'デッキを見る' }).click()
+  }
+  await page.getByRole('link', { name: '設定' }).click()
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'バックアップを書き出す' }).click()
+  const file = await (await download).path()
+  const zip = await JSZip.loadAsync(await readFile(file))
+  const media = JSON.parse(await zip.file('media-index.json')!.async('string'))
+  expect(media).toHaveLength(1)
+  expect(await zip.file(`media/${media[0].id}`)!.async('string')).toBe('new')
+  await page.getByRole('button', { name: 'データ削除' }).click()
+  await page.getByRole('button', { name: 'キャンセル' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('button', { name: 'データ削除' }).click()
+  await page.getByRole('button', { name: 'すべて削除する' }).click()
+  await expect(page.getByText('データを削除しました。')).toBeVisible()
+  await page.locator('input[type="file"]').setInputFiles(file)
+  await page.getByRole('button', { name: '置き換えて復元' }).click()
+  await expect(page.getByText('復元が完了しました。')).toBeVisible()
+  await page.getByRole('link', { name: '戻る' }).click()
+  await expect(page.getByText('英語', { exact: true })).toBeVisible()
 })

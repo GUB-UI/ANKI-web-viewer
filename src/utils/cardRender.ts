@@ -29,34 +29,25 @@ function secondField(note: Note): string {
   return values[1] ?? values[0] ?? ''
 }
 
-/**
- * Strips whitespace for comparison, keeping a map back to the source index.
- * Templates reflow the markup they emit, so only the non-space characters are
- * reliable when matching one rendering against another.
- */
-function squeezeWithMap(html: string): { text: string; index: number[] } {
-  let text = ''
-  const index: number[] = []
-  for (let i = 0; i < html.length; i++) {
-    const ch = html[i]!
-    if (/\s/.test(ch)) continue
-    text += ch
-    index.push(i)
-  }
-  return { text, index }
-}
-
-/**
- * Older imports baked {{FrontSide}} into the answer, and some templates repeat
- * the question themselves. Drop that leading copy so the answer shows once.
- */
+/** Older imports included {{FrontSide}}. Only remove a complete block or
+ * a question followed by an answer separator, never a plain word prefix. */
 export function stripRepeatedFront(front: string, back: string): string {
-  const question = squeezeWithMap(front).text
-  if (!question) return back
-  const { text, index } = squeezeWithMap(back)
-  if (text.length <= question.length || !text.startsWith(question)) return back
-  const cut = index[question.length - 1]! + 1
-  return back.slice(cut)
+  if (!front || !back || !back.includes('<')) return back
+  let pos = 0
+  for (let i = 0; i < front.length; i++) {
+    const char = front[i]!
+    if (/\s/.test(char)) continue
+    while (pos < back.length && /\s/.test(back[pos]!)) pos++
+    if (back[pos] !== char) return back
+    pos++
+  }
+  const rest = back.slice(pos)
+  if (!pos || !rest.trim()) return back
+  const hasDivider = /^\s*(?:<br\s*\/?>\s*)*<hr\b/i.test(rest)
+  const adjacentBlocks =
+    /<\/(?:div|p|li|h[1-6])>$/i.test(front.trimEnd()) &&
+    /^\s*<(?:div|p|li|h[1-6])\b/i.test(rest)
+  return hasDivider || adjacentBlocks ? rest : back
 }
 
 /** Anki's `<hr id=answer>` is redundant: the answer already sits below a divider. */
@@ -109,12 +100,14 @@ export function renderCardContent(
   if (card.front != null && card.back != null) {
     frontRaw = card.front
     backRaw = stripLeadingRule(stripRepeatedFront(card.front, card.back))
-  } else if (card.cardType === 'cloze' && card.clozeIndex != null) {
+  } else if (card.cardType === 'cloze') {
     const text = fieldValue(note, 'Text', 'Front', ...note.fieldOrder)
-    const extra = fieldValue(note, 'Back Extra', 'Extra')
-    frontRaw = renderClozeFront(text, card.clozeIndex)
-    backRaw = `${renderClozeBack(text, card.clozeIndex)}${extra ? `<div class="extra">${extra}</div>` : ''}`
-  } else if (card.cardType === 'basic-reverse' || card.templateOrd === 1) {
+    // Existing imports may have stored the wrong clozeIndex for gaps in numbering.
+    const index = Number.isInteger(card.templateOrd) ? card.templateOrd + 1 : card.clozeIndex ?? 1
+    const extra = note.fields['Back Extra'] || note.fields.Extra || ''
+    frontRaw = renderClozeFront(text, index)
+    backRaw = `${renderClozeBack(text, index)}${extra ? `<div class="extra">${extra}</div>` : ''}`
+  } else if (card.templateOrd === 1) {
     frontRaw = secondField(note)
     backRaw = fieldValue(note, 'Front', ...note.fieldOrder)
   } else {
@@ -156,8 +149,14 @@ export function rewriteMediaUrls(
   }
 
   return html.replace(
-    /\b(src|srcset)\s*=\s*(["'])(.*?)\2/gi,
-    (_full, attribute: string, quote: string, value: string) => {
+    /\b(src|srcset)\s*=\s*(?:(["'])(.*?)\2|([^\s>]+))/gi,
+    (_full, attribute: string, quote: string, quoted: string, bare: string) => {
+      const value = quoted ?? bare
+      if (!quote && attribute.toLowerCase() === 'src') {
+        const mapped = resolve(value)
+        return mapped ? `${attribute}="${mapped}"` : _full
+      }
+      quote ||= '"'
       if (attribute.toLowerCase() === 'srcset') {
         const rewritten = value
           .split(',')

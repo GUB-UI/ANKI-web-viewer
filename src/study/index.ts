@@ -21,7 +21,6 @@ export {
 export {
   beginFailedReview,
   countFailedCards,
-  getDailyNewOverride,
   setDailyNewOverride,
 } from './customStudy'
 export { getEffectiveNewLimit } from './dailyNew'

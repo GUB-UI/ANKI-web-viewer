@@ -1,7 +1,8 @@
 import JSZip from 'jszip'
 import { db, ensureSettings } from '../db/database'
+import { backupFilename } from './shareBackup'
 
-export async function exportBackup(): Promise<Blob> {
+export async function exportBackup(): Promise<File> {
   const [decks, notes, cards, reviewLogs, media, settings, dailyOverrides] =
     await Promise.all([
       db.decks.toArray(),
@@ -42,15 +43,8 @@ export async function exportBackup(): Promise<Blob> {
   zip.file('media-index.json', JSON.stringify(mediaIndex))
 
   const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' })
-  await db.settings.update('settings', { lastBackupAt: exportedAt })
-  return blob
-}
-
-export function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return new File([blob], backupFilename(new Date(exportedAt)), {
+    type: 'application/zip',
+    lastModified: exportedAt,
+  })
 }

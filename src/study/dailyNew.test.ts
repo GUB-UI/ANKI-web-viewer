@@ -3,7 +3,7 @@ import { db, ensureSettings } from '../db/database'
 import type { Card, Deck, Note, ReviewLog } from '../db/schema'
 import { startOfTodayMs, todayKey } from '../utils/dates'
 import {
-  countSelectableNewForStudyRoot,
+  allocateNewCards,
   loadDailyNewContext,
 } from './dailyNew'
 
@@ -104,7 +104,7 @@ describe('daily new-card budgets', () => {
     expect(context.introducedInSubtree.get('root')).toBe(1)
     expect(context.remainingByDeck.get('root')).toBe(2)
     expect(
-      countSelectableNewForStudyRoot(
+      allocateNewCards(
         'root',
         new Map([
           ['a', 10],
@@ -112,7 +112,7 @@ describe('daily new-card budgets', () => {
         ]),
         context,
       ),
-    ).toBe(2)
+    ).toEqual(new Map([['a', 2]]))
   })
 
   it('applies one parent override without changing child limits', async () => {
@@ -127,7 +127,7 @@ describe('daily new-card budgets', () => {
     expect(context.remainingByDeck.get('root')).toBe(1)
     expect(context.remainingByDeck.get('a')).toBe(10)
     expect(
-      countSelectableNewForStudyRoot(
+      allocateNewCards(
         'root',
         new Map([
           ['a', 10],
@@ -135,6 +135,6 @@ describe('daily new-card budgets', () => {
         ]),
         context,
       ),
-    ).toBe(1)
+    ).toEqual(new Map([['a', 1]]))
   })
 })

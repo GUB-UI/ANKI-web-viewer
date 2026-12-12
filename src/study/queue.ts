@@ -1,3 +1,4 @@
+import { capDurationMs } from '../db/reviewFields'
 import { db } from '../db/database'
 import type { Card, Deck, DeckCounts } from '../db/schema'
 import {
@@ -6,14 +7,9 @@ import {
   fetchDueCountsByDeck,
   fetchNewCardsByDeck,
 } from './cardQueries'
-import {
-  loadDailyNewContext,
-  selectNewCardsForStudyRoot,
-  subtreeIds,
-} from './dailyNew'
-import { computeDeckCounts } from './deckTree'
-import { frontsFromTodayLogs, type TodayFront } from './todayFronts'
-import { startOfTodayMs } from '../utils/dates'
+import { allocateNewCards, loadDailyNewContext } from './dailyNew'
+import { computeDeckCounts, subtreeIds } from './deckTree'
+import { frontsFromTodayLogs, loadTodayLogs, type TodayFront } from './todayFronts'
 
 /** Keep near-term learning steps available when a study session is reopened. */
 export const LEARNING_RESTORE_WINDOW_MS = 25 * 60 * 1000
@@ -22,16 +18,26 @@ export async function buildStudyQueue(rootDeckId: string): Promise<{
   cards: Card[]
   deckIds: string[]
 }> {
-  const decks = await db.decks.toArray()
-  const dailyNew = await loadDailyNewContext(Date.now(), decks)
-  const deckIds = subtreeIds(rootDeckId, dailyNew)
   const now = Date.now()
+  const dailyNew = await loadDailyNewContext(now)
+  const deckIds = subtreeIds(rootDeckId, dailyNew)
 
-  const [{ learning, review }, newByDeck] = await Promise.all([
+  async function loadNewCards() {
+    const remaining = dailyNew.remainingByDeck.get(rootDeckId)
+    if (!remaining) return []
+    // Avoid reading a full daily allowance from every child of a large deck.
+    const limits = deckIds.length === 1
+      ? new Map([[rootDeckId, remaining]])
+      : allocateNewCards(rootDeckId, await countActiveNewByDeck(deckIds), dailyNew)
+    const ids = [...limits.keys()]
+    const rows = await fetchNewCardsByDeck(ids, limits)
+    return ids.flatMap(id => rows.get(id) ?? [])
+  }
+
+  const [{ learning, review }, newCards] = await Promise.all([
     fetchDueCardsByDeck(deckIds, now, now + LEARNING_RESTORE_WINDOW_MS),
-    fetchNewCardsByDeck(deckIds, dailyNew.remainingByDeck),
+    loadNewCards(),
   ])
-  const newCards = selectNewCardsForStudyRoot(rootDeckId, newByDeck, dailyNew)
 
   // Intraday learning first, followed by due review and then bounded new cards.
   const cards = [...learning, ...review, ...newCards]
@@ -44,14 +50,13 @@ export async function snapshotHomeState(now = Date.now()): Promise<{
   today: { new: number; review: number; durationMs: number }
   todayFronts: TodayFront[]
 }> {
-  const decks = await db.decks.toArray()
+  const [decks, todayLogs] = await Promise.all([db.decks.toArray(), loadTodayLogs(now)])
   const deckIds = decks.map((deck) => deck.id)
-  const dailyNew = await loadDailyNewContext(now, decks)
-  const start = startOfTodayMs(new Date(now))
-  const [dueByDeck, availableNewByDeck, todayLogs] = await Promise.all([
+  const [dueByDeck, availableNewByDeck, dailyNew, todayFronts] = await Promise.all([
     fetchDueCountsByDeck(deckIds, now, now + LEARNING_RESTORE_WINDOW_MS),
     countActiveNewByDeck(deckIds),
-    db.reviewLogs.where('reviewedAt').aboveOrEqual(start).toArray(),
+    loadDailyNewContext(now, decks, todayLogs),
+    frontsFromTodayLogs(todayLogs),
   ])
   const counts = computeDeckCounts(decks, dueByDeck, availableNewByDeck, dailyNew)
   const today = decks
@@ -68,9 +73,8 @@ export async function snapshotHomeState(now = Date.now()): Promise<{
       { new: 0, review: 0, durationMs: 0 },
     )
   today.durationMs = todayLogs.reduce(
-    (sum, log) => (log.reviewedAt > now ? sum : sum + (log.durationMs ?? 0)),
+    (sum, log) => sum + (capDurationMs(log.durationMs) ?? 0),
     0,
   )
-  const todayFronts = await frontsFromTodayLogs(todayLogs, now, decks)
   return { decks, counts, today, todayFronts }
 }

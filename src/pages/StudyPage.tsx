@@ -2,21 +2,25 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { StudyCardView } from '../components/StudyCard'
 import { db, ensureSettings } from '../db/database'
-import type { Card, Note, RatingValue, ReviewSource } from '../db/schema'
+import type { Card, RatingValue, ReviewSource } from '../db/schema'
 import {
   applyRating,
   loadStudyCards,
   ratingPreviews,
   remainingCounts,
 } from '../study'
-import { renderCardContent } from '../utils/cardRender'
+import { renderCardContent, type RenderedCard } from '../utils/cardRender'
 import { releaseAudioSession } from '../utils/audio'
 
 export function StudyPage({ source = 'normal' as ReviewSource }) {
   const { deckId = '' } = useParams()
+  return <StudySession key={source + ':' + deckId} deckId={deckId} source={source} />
+}
+
+function StudySession({ source, deckId }: { source: ReviewSource; deckId: string }) {
   const [queue, setQueue] = useState<Card[]>([])
-  const [note, setNote] = useState<Note | null>(null)
-  const [deckPath, setDeckPath] = useState('')
+  const [content, setContent] = useState<{ card: Card; rendered: RenderedCard | null }>()
+  const [error, setError] = useState('')
   const [showAnswer, setShowAnswer] = useState(false)
   const [loading, setLoading] = useState(true)
   const [swipeEnabled, setSwipeEnabled] = useState(true)
@@ -30,20 +34,20 @@ export function StudyPage({ source = 'normal' as ReviewSource }) {
   useEffect(() => {
     let alive = true
     ;(async () => {
-      setLoading(true)
-      const settings = await ensureSettings()
+      const [settings, cards] = await Promise.all([
+        ensureSettings(),
+        loadStudyCards(deckId, source),
+      ])
       if (!alive) return
       setSwipeEnabled(settings.swipeEnabled)
       setAutoFlipEnabled(settings.autoFlipEnabled)
       setAutoFlipSeconds(settings.autoFlipSeconds)
 
-      const cards = await loadStudyCards(deckId, source)
-      if (!alive) return
       setQueue(cards)
-      setAnswered(0)
-      setShowAnswer(false)
       setLoading(false)
-    })()
+    })().catch(() => {
+      if (alive) setError('学習データを読み込めませんでした。')
+    })
     return () => {
       alive = false
     }
@@ -56,30 +60,25 @@ export function StudyPage({ source = 'normal' as ReviewSource }) {
   }, [])
 
   useEffect(() => {
-    if (!card) {
-      setNote(null)
-      return
-    }
+    if (!card) return
     let alive = true
-    ;(async () => {
-      const [n, d] = await Promise.all([
-        db.notes.get(card.noteId),
-        db.decks.get(card.deckId),
-      ])
-      if (!alive) return
-      setNote(n ?? null)
-      setDeckPath(d?.path ?? '')
-    })()
+    Promise.all([db.notes.get(card.noteId), db.decks.get(card.deckId)])
+      .then(([note, deck]) => {
+        if (!alive) return
+        setContent({
+          card,
+          rendered: note ? renderCardContent(card, note, deck?.path ?? '') : null,
+        })
+      })
+      .catch(() => {
+        if (alive) setError('カードを読み込めませんでした。')
+      })
     return () => {
       alive = false
     }
   }, [card])
 
-  const rendered = useMemo(() => {
-    if (!card || !note) return null
-    return renderCardContent(card, note, deckPath)
-  }, [card, note, deckPath])
-
+  const rendered = content?.card === card ? content?.rendered : undefined
   const previews = useMemo(() => ratingPreviews(card ?? null, source), [card, source])
   const reveal = useCallback(() => setShowAnswer(true), [])
 
@@ -87,16 +86,18 @@ export function StudyPage({ source = 'normal' as ReviewSource }) {
     if (!card || busy) return
     setBusy(true)
     try {
-      const { remaining } = await applyRating(
+      const { updated, remaining } = await applyRating(
         card,
         rating,
         source,
         queue,
         durationMs,
       )
-      setAnswered((n) => n + 1)
+      if (updated) setAnswered((n) => n + 1)
       setShowAnswer(false)
       setQueue(remaining)
+    } catch {
+      setError('評価を保存できませんでした。デッキに戻って再度お試しください。')
     } finally {
       setBusy(false)
     }
@@ -105,8 +106,8 @@ export function StudyPage({ source = 'normal' as ReviewSource }) {
   const done = !loading && !card
 
   useEffect(() => {
-    if (done) releaseAudioSession()
-  }, [done])
+    if (done || error) releaseAudioSession()
+  }, [done, error])
   const remaining = useMemo(() => remainingCounts(queue), [queue])
   const totalHint = answered + queue.length
   const progress = totalHint ? answered / totalHint : 0
@@ -136,7 +137,9 @@ export function StudyPage({ source = 'normal' as ReviewSource }) {
         <div style={{ width: `${Math.min(progress, 1) * 100}%` }} />
       </div>
 
-      {loading ? (
+      {error ? (
+        <p role="alert">{error}</p>
+      ) : loading || (card && rendered === undefined) ? (
         <p className="muted">読み込み中...</p>
       ) : done ? (
         <div className="done-panel">
@@ -176,8 +179,4 @@ export function StudyPage({ source = 'normal' as ReviewSource }) {
       )}
     </div>
   )
-}
-
-export function CustomReviewPage() {
-  return <StudyPage source="custom" />
 }

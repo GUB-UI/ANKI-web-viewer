@@ -23,33 +23,24 @@ function isLearning(card: Card): boolean {
   return card.state === 'learning' || card.state === 'relearning'
 }
 
-function insertAfterReviewGap(rest: Card[], updated: Card, gap: number): Card[] {
-  let reviewsSeen = 0
-  let lastReview = -1
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i].state !== 'review') continue
-    reviewsSeen += 1
-    lastReview = i
-    if (reviewsSeen >= gap) {
-      return [...rest.slice(0, i + 1), updated, ...rest.slice(i + 1)]
-    }
-  }
-  if (lastReview >= 0) {
-    return [...rest.slice(0, lastReview + 1), updated, ...rest.slice(lastReview + 1)]
-  }
-  if (rest.length === 0) return []
-  const skip = Math.min(gap, rest.length)
-  return [...rest.slice(0, skip), updated, ...rest.slice(skip)]
-}
-
 export function continueQueue(
   remaining: Card[],
   updated: Card,
   source: ReviewSource,
 ): Card[] {
-  const rest = remaining.filter((card) => card.id !== updated.id)
-  if (source !== 'normal' || !isLearning(updated)) return rest
-  return insertAfterReviewGap(rest, updated, LEARNING_REQUEUE_REVIEW_GAP)
+  const rest = remaining.filter(card => card.id !== updated.id)
+  if (!rest.length || source !== 'normal' || !isLearning(updated)) return rest
+
+  let reviews = 0
+  let insertAt = 0
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i].state !== 'review') continue
+    insertAt = i + 1
+    if (++reviews === LEARNING_REQUEUE_REVIEW_GAP) break
+  }
+  // Only mutate our private copy, never the queue held by React.
+  rest.splice(insertAt || LEARNING_REQUEUE_REVIEW_GAP, 0, updated)
+  return rest
 }
 
 export async function loadStudyCards(
@@ -67,11 +58,13 @@ export async function applyRating(
   source: ReviewSource,
   queue: Card[],
   durationMs?: number,
-): Promise<{ updated: Card; remaining: Card[] }> {
+): Promise<{ updated: Card | null; remaining: Card[] }> {
   const updated = await answerCard(card, rating, source, durationMs)
   return {
     updated,
-    remaining: continueQueue(queue, updated, source),
+    remaining: updated
+      ? continueQueue(queue, updated, source)
+      : queue.filter((item) => item.id !== card.id),
   }
 }
 

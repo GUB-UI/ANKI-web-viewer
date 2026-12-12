@@ -84,8 +84,8 @@ const intervals: { fn: () => void; ms: number }[] = []
 
 async function loadAudioModule(hidden = false) {
   vi.resetModules()
-    lastCtx = null
-    intervals.length = 0
+  lastCtx = null
+  intervals.length = 0
   vi.stubGlobal(
     'document',
     {
@@ -108,11 +108,9 @@ async function loadAudioModule(hidden = false) {
   })
   vi.stubGlobal(
     'AudioContext',
-    class extends FakeAudioContext {
-      constructor() {
-        super()
-        lastCtx = this
-      }
+    function AudioContext() {
+      lastCtx = new FakeAudioContext()
+      return lastCtx
     },
   )
   vi.stubGlobal('webkitAudioContext', FakeAudioContext)

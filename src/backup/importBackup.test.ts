@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { db, ensureSettings } from '../db/database'
+import { clearAllData, db, ensureSettings } from '../db/database'
 import type { Card, Deck, Note } from '../db/schema'
 import { RestoreError, restoreBackup } from './importBackup'
 
@@ -125,4 +125,11 @@ describe('restoreBackup', () => {
     expect(await db.decks.get(oldDeck.id)).toBeDefined()
     expect(await db.cards.get(oldCard.id)).toBeDefined()
   })
+})
+
+it('rolls back a full reset if writing the defaults fails', async () => {
+  vi.spyOn(db.settings, 'put').mockRejectedValueOnce(new Error('write failed'))
+  await expect(clearAllData()).rejects.toThrow('write failed')
+  expect(await db.cards.get(oldCard.id)).toEqual(oldCard)
+  expect(await db.decks.get(oldDeck.id)).toEqual(oldDeck)
 })

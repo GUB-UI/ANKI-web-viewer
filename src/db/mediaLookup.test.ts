@@ -49,3 +49,12 @@ describe('lookupMediaByFilenames', () => {
     expect(where).not.toHaveBeenCalled()
   })
 })
+
+it('keeps exact matches and resolves other spellings by id in the same batch', async () => {
+  await db.media.bulkPut([
+    media({ id: 'z', filename: 'Word.mp3' }),
+    media({ id: 'a', filename: 'word.mp3' }),
+  ])
+  const rows = await lookupMediaByFilenames(['Word.mp3', 'WORD.mp3'])
+  expect(rows.map(row => row.id).sort()).toEqual(['a', 'z'])
+})

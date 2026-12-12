@@ -3,8 +3,8 @@ import { Link, useNavigate } from 'react-router-dom'
 import { liveQuery } from 'dexie'
 import { ActionSheet } from '../components/ActionSheet'
 import { DeckTree } from '../components/DeckTree'
-import { downloadBlob } from '../backup/exportBackup'
-import { ensureSettings, requestPersistentStorage } from '../db/database'
+import { downloadBlob } from '../utils/downloadBlob'
+import { requestPersistentStorage } from '../db/database'
 import type { Deck } from '../db/schema'
 import {
   buildDeckForest,
@@ -29,18 +29,26 @@ export function DecksPage() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [menuDeck, setMenuDeck] = useState<Deck | null>(null)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [refresh, setRefresh] = useState(0)
   const [loadError, setLoadError] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [actionError, setActionError] = useState('')
 
   useEffect(() => {
-    void ensureSettings()
     void requestPersistentStorage()
     releaseAudioSession()
   }, [])
 
   useEffect(() => {
-    const sub = liveQuery(async () => snapshotHomeState()).subscribe({
+    // Time can change the due counts even while IndexedDB is idle.
+    const refreshHome = () => {
+      if (!document.hidden) setRefresh(n => n + 1)
+    }
+    const midnight = new Date()
+    midnight.setHours(24, 0, 0, 0)
+    const timer = window.setTimeout(refreshHome, midnight.getTime() - Date.now())
+    document.addEventListener('visibilitychange', refreshHome)
+    const sub = liveQuery(() => snapshotHomeState()).subscribe({
       next: ({ decks: deckList, counts: c, today: t, todayFronts: fronts }) => {
         setLoadError('')
         setDecks(deckList)
@@ -58,8 +66,12 @@ export function DecksPage() {
         setLoadError('デッキを読み込めませんでした。アプリを再起動してください。')
       },
     })
-    return () => sub.unsubscribe()
-  }, [])
+    return () => {
+      sub.unsubscribe()
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', refreshHome)
+    }
+  }, [refresh])
 
   const forest = useMemo(() => buildDeckForest(decks), [decks])
 

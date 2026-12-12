@@ -176,15 +176,10 @@ export async function requestPersistentStorage(): Promise<boolean> {
 }
 
 export async function clearAllData(): Promise<void> {
-  await Promise.all([
-    db.decks.clear(),
-    db.notes.clear(),
-    db.cards.clear(),
-    db.reviewLogs.clear(),
-    db.media.clear(),
-    db.dailyOverrides.clear(),
-  ])
-  await db.settings.put(DEFAULT_SETTINGS)
+  await db.transaction('rw', db.tables, async () => {
+    await Promise.all(db.tables.map(table => table.clear()))
+    await db.settings.put(DEFAULT_SETTINGS)
+  })
   setAudioVolume(DEFAULT_SETTINGS.audioVolume)
   invalidateMediaCaches()
   invalidateDecodedAudio()

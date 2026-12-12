@@ -6,8 +6,7 @@ import {
 } from '../db/reviewFields'
 import { db } from '../db/database'
 import type { Card, Deck, Note, ReviewLog } from '../db/schema'
-import { applyFsrsDefaults, fromAnkiScheduling } from '../scheduler/fsrs'
-import { extractClozeIndices } from '../utils/cloze'
+import { fromAnkiScheduling } from '../scheduler/fsrs'
 import { createId } from '../utils/id'
 import { guessMimeType, isSupportedMedia } from '../utils/mediaRefs'
 import {
@@ -57,14 +56,11 @@ function buildDeckHierarchy(
   ankiDecks: Map<string, { id: string; name: string; newPerDay: number }>,
   defaultNew: number,
 ): { decks: Deck[]; ankiIdToOurs: Map<string, string> } {
-  const paths = [...ankiDecks.values()]
-    .map((d) => d.name)
-    .filter((n) => n !== '')
-    .sort((a, b) => a.localeCompare(b))
-
+  const byPath = new Map([...ankiDecks.values()].map(deck => [deck.name, deck]))
   // Ensure intermediate parents exist
   const pathSet = new Set<string>()
-  for (const path of paths) {
+  for (const path of byPath.keys()) {
+    if (!path) continue
     const parts = path.split('::')
     for (let i = 0; i < parts.length; i++) {
       pathSet.add(parts.slice(0, i + 1).join('::'))
@@ -84,7 +80,7 @@ function buildDeckHierarchy(
     const parentPath = parts.slice(0, -1).join('::')
     const id = createId('deck')
     pathToId.set(path, id)
-    const anki = [...ankiDecks.values()].find((d) => d.name === path)
+    const anki = byPath.get(path)
     decks.push({
       id,
       name,
@@ -136,10 +132,10 @@ interface ImportSource {
   close(): Promise<void>
 }
 
-async function openImportSource(file: File | Blob, zip: JSZip): Promise<ImportSource> {
+async function openImportSource(bytes: Uint8Array, zip: JSZip): Promise<ImportSource> {
   // Modern exports include a dummy collection.anki2; always prefer the real anki21b.
   if (zip.file('collection.anki21b')) {
-    const modern = await openModernApkg(file)
+    const modern = await openModernApkg(bytes)
     return {
       crt: modern.crt,
       models: modern.models,
@@ -248,8 +244,10 @@ export async function importApkg(
   report({ phase: 'unzip', message: 'ZIPを展開中...' })
 
   let zip: JSZip
+  let bytes: Uint8Array
   try {
-    zip = await JSZip.loadAsync(file)
+    bytes = new Uint8Array(await file.arrayBuffer())
+    zip = await JSZip.loadAsync(bytes)
   } catch (e) {
     throw new ImportError(
       'ZIPとして読み込めませんでした。',
@@ -259,7 +257,7 @@ export async function importApkg(
 
   let source: ImportSource
   try {
-    source = await openImportSource(file, zip)
+    source = await openImportSource(bytes, zip)
   } catch (error) {
     if (error instanceof ImportError) throw error
     throw new ImportError(
@@ -282,10 +280,7 @@ export async function importApkg(
     })
 
     const notes: Note[] = []
-    const noteIdMap = new Map<string, string>()
-    const noteById = new Map<string, Note>()
-    const noteMidByOurs = new Map<string, string>()
-
+    const noteByAnkiId = new Map<string, { note: Note; model?: AnkiModel }>()
     for (const row of noteRows) {
       const mid = String(row.mid)
       const model = models.get(mid)
@@ -304,8 +299,6 @@ export async function importApkg(
         ? detectNoteType(model)
         : { noteType: 'Unknown' }
       const id = createId('note')
-      noteIdMap.set(String(row.id), id)
-      noteMidByOurs.set(id, mid)
       const note: Note = {
         id,
         fields,
@@ -317,19 +310,18 @@ export async function importApkg(
         fieldOrder: Object.keys(fields),
       }
       notes.push(note)
-      noteById.set(id, note)
+      noteByAnkiId.set(String(row.id), { note, model })
     }
 
     const cards: Card[] = []
-    const ankiCardIdMap = new Map<string, string>()
-    const cardsPerDeck = new Map<string, number>()
+    const cardByAnkiId = new Map<string, Card>()
+    const populatedDecks = new Set<string>()
 
     for (let i = 0; i < cardRows.length; i++) {
       const row = cardRows[i]!
-      const noteOurs = noteIdMap.get(String(row.nid))
-      if (!noteOurs) continue
-      const note = noteById.get(noteOurs)!
-      const model = models.get(noteMidByOurs.get(noteOurs) ?? '')
+      const entry = noteByAnkiId.get(String(row.nid))
+      if (!entry) continue
+      const { note, model } = entry
       const { cardType } = model
         ? detectNoteType(model)
         : { cardType: 'other' as const }
@@ -337,8 +329,7 @@ export async function importApkg(
       const originalDeckId = Number(row.odid ?? 0) > 0 ? row.odid : row.did
       const deckOurs =
         ankiIdToOurs.get(String(originalDeckId)) ??
-        decks[0]?.id ??
-        createId('deck')
+        decks[0]!.id
       const ord = Number(row.ord ?? 0)
       const queue = Number(row.queue ?? 0)
       const memory = parseAnkiCardMemory(row.data)
@@ -360,9 +351,8 @@ export async function importApkg(
       let back: string | undefined
 
       if (cardType === 'cloze') {
-        const text = note.fields.Text ?? note.fields[note.fieldOrder[0]!] ?? ''
-        const indices = extractClozeIndices(text)
-        clozeIndex = indices[ord] ?? ord + 1
+        // Anki ord is zero-based even when cloze numbers have gaps.
+        clozeIndex = ord + 1
       } else if (model?.templates[ord]) {
         const tmpl = model.templates[ord]!
         front = renderAnkiTemplate(tmpl.qfmt, note.fields)
@@ -374,11 +364,9 @@ export async function importApkg(
         })
       }
 
-      const id = createId('card')
-      ankiCardIdMap.set(String(row.id), id)
-      cards.push({
-        id,
-        noteId: noteOurs,
+      const card: Card = {
+        id: createId('card'),
+        noteId: note.id,
         deckId: deckOurs,
         active: queue < 0 ? 0 : 1,
         sortOrder:
@@ -389,9 +377,11 @@ export async function importApkg(
         clozeIndex,
         front,
         back,
-        ...applyFsrsDefaults(scheduling),
-      })
-      cardsPerDeck.set(deckOurs, (cardsPerDeck.get(deckOurs) ?? 0) + 1)
+        ...scheduling,
+      }
+      cards.push(card)
+      cardByAnkiId.set(String(row.id), card)
+      populatedDecks.add(deckOurs)
 
       if (i % 200 === 0 || i === cardRows.length - 1) {
         report({
@@ -402,11 +392,11 @@ export async function importApkg(
       }
     }
 
-    const deckByCardId = new Map(cards.map((card) => [card.id, card.deckId]))
+    if (!cards.length) throw new ImportError('取り込めるカードがありません。')
     const reviews: ReviewLog[] = []
     for (const row of revlogRows) {
-      const cardId = ankiCardIdMap.get(String(row.cid))
-      if (!cardId) continue
+      const card = cardByAnkiId.get(String(row.cid))
+      if (!card) continue
       const ease = Number(row.ease ?? 0)
       const reviewType = Number(row.type ?? 0)
       // Manual/rescheduling rows and ease=0 are not learning answers.
@@ -416,24 +406,26 @@ export async function importApkg(
       const reviewedAt = Number(row.id)
       reviews.push({
         id: createId('rev'),
-        cardId,
-        deckId: deckByCardId.get(cardId),
+        cardId: card.id,
+        deckId: card.deckId,
         reviewedAt: reviewedAt > 1e12 ? reviewedAt : reviewedAt * 1000,
         rating,
         source: 'normal',
-        scheduledDays: Math.abs(Number(row.ivl ?? 0)),
-        elapsedDays: Math.abs(Number(row.lastIvl ?? 0)),
+        scheduledDays: intervalDaysFromAnkiIvl(Number(row.ivl ?? 0)),
+        elapsedDays: intervalDaysFromAnkiIvl(Number(row.lastIvl ?? 0)),
         durationMs: capDurationMs(Number(row.time ?? 0)),
         intervalBefore: intervalDaysFromAnkiIvl(Number(row.lastIvl ?? 0)),
         stateBefore: stateBeforeFromAnkiType(reviewType),
       })
     }
 
+    // Keep only the final entry per exact filename so backups remain restorable.
+    const mediaEntries = [...new Map(source.mediaEntries.map(m => [m.filename, m])).values()]
     report({
       phase: 'media',
       cardsDone: cards.length,
       cardsTotal: cards.length,
-      mediaTotal: source.mediaEntries.length,
+      mediaTotal: mediaEntries.length,
       message: 'メディアを取り込み中...',
     })
 
@@ -445,8 +437,8 @@ export async function importApkg(
       blob: Blob
     }[] = []
 
-    for (let i = 0; i < source.mediaEntries.length; i++) {
-      const { filename, bytes } = source.mediaEntries[i]!
+    for (let i = 0; i < mediaEntries.length; i++) {
+      const { filename, bytes } = mediaEntries[i]!
       const buf = await bytes()
       const mimeType = guessMimeType(filename)
       mediaRows.push(
@@ -457,13 +449,13 @@ export async function importApkg(
           blob: new Blob([buf.slice()], { type: mimeType }),
         }),
       )
-      if (i % 50 === 0 || i === source.mediaEntries.length - 1) {
+      if (i % 50 === 0 || i === mediaEntries.length - 1) {
         report({
           phase: 'media',
           cardsDone: cards.length,
           cardsTotal: cards.length,
           mediaDone: i + 1,
-          mediaTotal: source.mediaEntries.length,
+          mediaTotal: mediaEntries.length,
         })
       }
     }
@@ -472,9 +464,9 @@ export async function importApkg(
     const keepDeckIds = new Set<string>()
     const deckById = new Map(decks.map((deck) => [deck.id, deck]))
     for (const deck of decks) {
-      if ((cardsPerDeck.get(deck.id) ?? 0) > 0) {
+      if (populatedDecks.has(deck.id)) {
         let cur: Deck | undefined = deck
-        while (cur) {
+        while (cur && !keepDeckIds.has(cur.id)) {
           keepDeckIds.add(cur.id)
           cur = cur.parentId ? deckById.get(cur.parentId) : undefined
         }
@@ -492,51 +484,34 @@ export async function importApkg(
         const existingDecks = await db.decks.toArray()
         const pathToExisting = new Map(existingDecks.map((d) => [d.path, d.id]))
         const deckIdRemap = new Map<string, string>()
-
+        const additions: Deck[] = []
+        // buildDeckHierarchy returns parents before children.
         for (const deck of decksToSave) {
           const existingId = pathToExisting.get(deck.path)
           if (existingId) {
             deckIdRemap.set(deck.id, existingId)
           } else {
-            // remap parent too
-            if (deck.parentId && deckIdRemap.has(deck.parentId)) {
-              deck.parentId = deckIdRemap.get(deck.parentId)
-            } else if (deck.parentId) {
-              const parentDeck = decks.find((d) => d.id === deck.parentId)
-              if (parentDeck && pathToExisting.has(parentDeck.path)) {
-                deck.parentId = pathToExisting.get(parentDeck.path)
-              }
-            }
-            await db.decks.put(deck)
-            pathToExisting.set(deck.path, deck.id)
+            if (deck.parentId) deck.parentId = deckIdRemap.get(deck.parentId) ?? deck.parentId
+            additions.push(deck)
           }
         }
-
-        const remapDeck = (id: string) => deckIdRemap.get(id) ?? id
-
+        if (additions.length) await db.decks.bulkPut(additions)
+        if (deckIdRemap.size) {
+          for (const card of cards) card.deckId = deckIdRemap.get(card.deckId) ?? card.deckId
+          for (const review of reviews) {
+            if (review.deckId) review.deckId = deckIdRemap.get(review.deckId) ?? review.deckId
+          }
+        }
         await db.notes.bulkPut(notesToSave)
-        await db.cards.bulkPut(
-          cards.map((c) => ({ ...c, deckId: remapDeck(c.deckId) })),
-        )
-        if (reviews.length) {
-          // chunk large revlogs
-          const chunk = 1000
-          for (let i = 0; i < reviews.length; i += chunk) {
-            await db.reviewLogs.bulkPut(
-              reviews.slice(i, i + chunk).map((review) => ({
-                ...review,
-                deckId: review.deckId ? remapDeck(review.deckId) : undefined,
-              })),
-            )
-          }
+        await db.cards.bulkPut(cards)
+        for (let i = 0; i < reviews.length; i += 1000) {
+          await db.reviewLogs.bulkPut(reviews.slice(i, i + 1000))
         }
-        if (mediaRows.length) {
-          // replace same filename
-          for (const m of mediaRows) {
-            const old = await db.media.where('filename').equals(m.filename).first()
-            if (old) await db.media.delete(old.id)
-          }
-          await db.media.bulkPut(mediaRows)
+        for (let i = 0; i < mediaRows.length; i += 100) {
+          const batch = mediaRows.slice(i, i + 100)
+          const names = batch.map(row => row.filename)
+          await db.media.where('filename').anyOf(names).delete()
+          await db.media.bulkPut(batch)
         }
       },
     )

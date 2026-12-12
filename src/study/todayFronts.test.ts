@@ -101,3 +101,11 @@ describe('todayFrontsMarkdown', () => {
     expect(todayFrontsFilename('2026-08-20')).toBe('今日の単語-2026-08-20.md')
   })
 })
+
+it('uses the current imported front even if the same card id was restored', async () => {
+  await db.reviewLogs.add(log({ id: 'r', cardId: 'c1' }))
+  await db.cards.update('c1', { front: 'first', back: 'one' })
+  expect((await loadTodayFronts())[0]?.text).toBe('first')
+  await db.cards.update('c1', { front: 'second[sound:q.mp3]' })
+  expect((await loadTodayFronts())[0]?.text).toBe('second')
+})

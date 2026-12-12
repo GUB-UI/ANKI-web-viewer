@@ -1,3 +1,4 @@
+import { buildChildren } from './deckTree'
 import { db, ensureSettings } from '../db/database'
 import type { Card, Deck, ReviewLog } from '../db/schema'
 import { startOfTodayMs, todayKey } from '../utils/dates'
@@ -10,25 +11,6 @@ export interface DailyNewContext {
   introducedByDeck: Map<string, number>
   introducedInSubtree: Map<string, number>
   remainingByDeck: Map<string, number>
-}
-
-function buildChildren(decks: Deck[]): Map<string, string[]> {
-  const children = new Map<string, string[]>()
-  for (const deck of decks) {
-    if (!deck.parentId) continue
-    const list = children.get(deck.parentId) ?? []
-    list.push(deck.id)
-    children.set(deck.parentId, list)
-  }
-  const byId = new Map(decks.map((deck) => [deck.id, deck]))
-  for (const list of children.values()) {
-    list.sort((a, b) => {
-      const left = byId.get(a)!
-      const right = byId.get(b)!
-      return left.order - right.order || left.name.localeCompare(right.name)
-    })
-  }
-  return children
 }
 
 async function resolveMissingDeckIds(logs: ReviewLog[]): Promise<void> {
@@ -44,16 +26,19 @@ async function resolveMissingDeckIds(logs: ReviewLog[]): Promise<void> {
 export async function loadDailyNewContext(
   now = Date.now(),
   suppliedDecks?: Deck[],
+  todayLogs?: ReviewLog[],
 ): Promise<DailyNewContext> {
   const decks = suppliedDecks ?? (await db.decks.toArray())
   const [settings, overrides, introducedLogs] = await Promise.all([
     ensureSettings(),
     db.dailyOverrides.where('date').equals(todayKey(new Date(now))).toArray(),
-    db.reviewLogs
-      .where('[stateBefore+reviewedAt]')
-      .between(['new', startOfTodayMs(new Date(now))], ['new', now], true, true)
-      .filter((log) => log.source === 'normal')
-      .toArray(),
+    todayLogs
+      ? todayLogs.filter(log => log.stateBefore === 'new' && log.source === 'normal')
+      : db.reviewLogs
+          .where('[stateBefore+reviewedAt]')
+          .between(['new', startOfTodayMs(new Date(now))], ['new', now], true, true)
+          .filter((log) => log.source === 'normal')
+          .toArray(),
   ])
 
   await resolveMissingDeckIds(introducedLogs)
@@ -84,7 +69,7 @@ export async function loadDailyNewContext(
   )
 
   const deckById = new Map(decks.map((deck) => [deck.id, deck]))
-  const childrenOf = buildChildren(decks)
+  const childrenOf = buildChildren(decks, deckById)
   const introducedInSubtree = new Map<string, number>()
 
   const sumIntroduced = (deckId: string): number => {
@@ -117,86 +102,25 @@ export async function loadDailyNewContext(
   }
 }
 
-export function subtreeIds(rootId: string, context: DailyNewContext): string[] {
-  const result: string[] = []
-  const visit = (deckId: string) => {
-    result.push(deckId)
-    for (const childId of context.childrenOf.get(deckId) ?? []) visit(childId)
-  }
-  if (context.deckById.has(rootId)) visit(rootId)
-  return result
-}
-
-function scopeChain(
-  deckId: string,
+/** Allocate in study order, spending each parent budget only once. */
+export function allocateNewCards(
   rootId: string,
+  available: Map<string, number>,
   context: DailyNewContext,
-): string[] {
-  const chain: string[] = []
-  let current: Deck | undefined = context.deckById.get(deckId)
-  while (current) {
-    chain.push(current.id)
-    if (current.id === rootId) return chain
-    current = current.parentId ? context.deckById.get(current.parentId) : undefined
-  }
-  return []
-}
-
-function availableRoom(
-  chain: string[],
-  selectedByScope: Map<string, number>,
-  context: DailyNewContext,
-): number {
-  if (chain.length === 0) return 0
-  return Math.min(
-    ...chain.map(
-      (scopeId) =>
-        (context.remainingByDeck.get(scopeId) ?? 0) -
-        (selectedByScope.get(scopeId) ?? 0),
-    ),
-  )
-}
-
-export function selectNewCardsForStudyRoot(
-  rootId: string,
-  newByDeck: Map<string, Card[]>,
-  context: DailyNewContext,
-): Card[] {
-  const selected: Card[] = []
-  const selectedByScope = new Map<string, number>()
-
-  for (const deckId of subtreeIds(rootId, context)) {
-    const chain = scopeChain(deckId, rootId, context)
-    const room = Math.max(0, availableRoom(chain, selectedByScope, context))
-    const cards = (newByDeck.get(deckId) ?? []).slice(0, room)
-    selected.push(...cards)
-    for (const scopeId of chain) {
-      selectedByScope.set(scopeId, (selectedByScope.get(scopeId) ?? 0) + cards.length)
+): Map<string, number> {
+  const limits = new Map<string, number>()
+  function visit(id: string, budget: number): number {
+    const room = Math.min(budget, context.remainingByDeck.get(id) ?? 0)
+    let used = Math.min(room, available.get(id) ?? 0)
+    if (used > 0) limits.set(id, used)
+    for (const child of context.childrenOf.get(id) ?? []) {
+      if (used >= room) break
+      used += visit(child, room - used)
     }
+    return used
   }
-  return selected
-}
-
-export function countSelectableNewForStudyRoot(
-  rootId: string,
-  availableByDeck: Map<string, number>,
-  context: DailyNewContext,
-): number {
-  let selected = 0
-  const selectedByScope = new Map<string, number>()
-
-  for (const deckId of subtreeIds(rootId, context)) {
-    const chain = scopeChain(deckId, rootId, context)
-    const take = Math.max(
-      0,
-      Math.min(availableByDeck.get(deckId) ?? 0, availableRoom(chain, selectedByScope, context)),
-    )
-    selected += take
-    for (const scopeId of chain) {
-      selectedByScope.set(scopeId, (selectedByScope.get(scopeId) ?? 0) + take)
-    }
-  }
-  return selected
+  visit(rootId, Infinity)
+  return limits
 }
 
 export async function getEffectiveNewLimit(
@@ -204,12 +128,11 @@ export async function getEffectiveNewLimit(
   deck?: Deck,
 ): Promise<number> {
   const d = deck ?? (await db.decks.get(deckId))
-  const settings = await ensureSettings()
   const override = await db.dailyOverrides
     .where('[date+deckId]')
     .equals([todayKey(), deckId])
     .first()
   if (override) return override.newCardsLimit
   if (d?.newCardsPerDay != null) return d.newCardsPerDay
-  return settings.newCardsPerDay
+  return (await ensureSettings()).newCardsPerDay
 }

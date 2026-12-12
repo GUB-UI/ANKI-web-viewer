@@ -1,8 +1,5 @@
 import type { Deck, DeckCounts } from '../db/schema'
-import {
-  countSelectableNewForStudyRoot,
-  type DailyNewContext,
-} from './dailyNew'
+import type { DailyNewContext } from './dailyNew'
 
 export interface DeckNode {
   deck: Deck
@@ -45,29 +42,37 @@ export function buildDeckForest(decks: Deck[]): DeckNode[] {
   return roots
 }
 
-export function collectDescendantIds(rootId: string, decks: Deck[]): string[] {
-  const byId = new Map(decks.map((deck) => [deck.id, deck]))
-  const childrenMap = new Map<string, string[]>()
-  for (const d of decks) {
-    if (!d.parentId) continue
-    const list = childrenMap.get(d.parentId) ?? []
-    list.push(d.id)
-    childrenMap.set(d.parentId, list)
+export function buildChildren(decks: Deck[], byId: Map<string, Deck>): Map<string, string[]> {
+  const children = new Map<string, string[]>()
+  for (const deck of decks) {
+    if (!deck.parentId) continue
+    const list = children.get(deck.parentId) ?? []
+    list.push(deck.id)
+    children.set(deck.parentId, list)
   }
-  for (const list of childrenMap.values()) {
-    list.sort((leftId, rightId) => {
-      const left = byId.get(leftId)!
-      const right = byId.get(rightId)!
+  for (const list of children.values()) {
+    list.sort((a, b) => {
+      const left = byId.get(a)!
+      const right = byId.get(b)!
       return left.order - right.order || left.name.localeCompare(right.name)
     })
   }
+  return children
+}
+
+export function subtreeIds(rootId: string, context: Pick<DailyNewContext, 'childrenOf' | 'deckById'>): string[] {
   const result: string[] = []
   const visit = (deckId: string) => {
     result.push(deckId)
-    for (const childId of childrenMap.get(deckId) ?? []) visit(childId)
+    for (const childId of context.childrenOf.get(deckId) ?? []) visit(childId)
   }
-  if (byId.has(rootId)) visit(rootId)
+  if (context.deckById.has(rootId)) visit(rootId)
   return result
+}
+
+export function collectDescendantIds(rootId: string, decks: Deck[]): string[] {
+  const deckById = new Map(decks.map(deck => [deck.id, deck]))
+  return subtreeIds(rootId, { deckById, childrenOf: buildChildren(decks, deckById) })
 }
 
 export function computeDeckCounts(
@@ -77,27 +82,27 @@ export function computeDeckCounts(
   dailyNew: DailyNewContext,
 ): Map<string, DeckCounts> {
   const aggregated = new Map<string, DeckCounts>()
-  for (const deck of decks) {
-    const due = directDue.get(deck.id) ?? { new: 0, review: 0, learning: 0 }
-    aggregated.set(deck.id, {
-      new: countSelectableNewForStudyRoot(deck.id, availableNewByDeck, dailyNew),
-      review: due.review,
-      learning: due.learning,
-    })
+  // Each row uses its own cap. A parent's cap applies after summing its children.
+  function visit(id: string): DeckCounts {
+    const cached = aggregated.get(id)
+    if (cached) return cached
+    const due = directDue.get(id)
+    const counts = {
+      new: availableNewByDeck.get(id) ?? 0,
+      learning: due?.learning ?? 0,
+      review: due?.review ?? 0,
+    }
+    for (const childId of dailyNew.childrenOf.get(id) ?? []) {
+      const child = visit(childId)
+      counts.new += child.new
+      counts.learning += child.learning
+      counts.review += child.review
+    }
+    counts.new = Math.min(counts.new, dailyNew.remainingByDeck.get(id) ?? 0)
+    aggregated.set(id, counts)
+    return counts
   }
-
-  // Due cards aggregate to parents. New counts already use subtree-aware caps.
-  const sorted = [...decks].sort(
-    (a, b) => b.path.split('::').length - a.path.split('::').length,
-  )
-  for (const deck of sorted) {
-    if (!deck.parentId || !aggregated.has(deck.parentId)) continue
-    const parent = aggregated.get(deck.parentId)!
-    const child = aggregated.get(deck.id)!
-    parent.review += child.review
-    parent.learning += child.learning
-  }
-
+  for (const deck of decks) visit(deck.id)
   return aggregated
 }
 

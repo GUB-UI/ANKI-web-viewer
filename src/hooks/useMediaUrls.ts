@@ -1,84 +1,35 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { lookupMediaByFilenames } from '../db/mediaLookup'
-import { pickMediaRow, releaseMedia, retainMedia } from '../db/mediaCache'
+import { releaseMedia, retainMedia } from '../db/mediaCache'
 
-export type ResolvedMedia = {
-  url: string
-  blob: Blob
-}
+const empty = retainMedia([], [])
 
-/** Resolve media filenames to object URLs + typed blobs. */
-export function useMediaUrls(filenames: string[]): Map<string, string> {
-  const entries = useMediaEntries(filenames)
-  return entries.urls
-}
-
-export function useMediaEntries(filenames: string[]): {
-  urls: Map<string, string>
-  blobs: Map<string, Blob>
-  ids: Map<string, string>
-  /** True once the async lookup for this key has settled. */
-  ready: boolean
-} {
-  const [urls, setUrls] = useState<Map<string, string>>(() => new Map())
-  const [blobs, setBlobs] = useState<Map<string, Blob>>(() => new Map())
-  const [ids, setIds] = useState<Map<string, string>>(() => new Map())
-  const [ready, setReady] = useState(filenames.length === 0)
-  const heldRef = useRef<string[]>([])
-  const key = filenames.join('\0')
+/** Each card supplies a memoized list of unique filenames. */
+export function useMediaEntries(filenames: string[]) {
+  const [loaded, setLoaded] = useState<{
+    filenames: string[]
+    entries: ReturnType<typeof retainMedia>
+  } | null>(null)
 
   useEffect(() => {
+    if (!filenames.length) return
     let cancelled = false
-    setReady(false)
-
-    ;(async () => {
-      const unique = key ? [...new Set(key.split('\0').filter(Boolean))] : []
-
-      if (unique.length === 0) {
-        if (!cancelled) {
-          releaseMedia(heldRef.current)
-          heldRef.current = []
-          setUrls(new Map())
-          setBlobs(new Map())
-          setIds(new Map())
-          setReady(true)
-        }
-        return
-      }
-
-      const rows = await lookupMediaByFilenames(unique)
+    let held: ReturnType<typeof retainMedia> | undefined
+    lookupMediaByFilenames(filenames).then(rows => {
       if (cancelled) return
-
-      releaseMedia(heldRef.current)
-      const retained = retainMedia(rows, unique)
-      heldRef.current = retained.ids
-      const idMap = new Map<string, string>()
-      for (const name of unique) {
-        const row = pickMediaRow(rows, name)
-        if (row) {
-          idMap.set(name, row.id)
-          idMap.set(name.toLowerCase(), row.id)
-          idMap.set(row.filename, row.id)
-        }
-      }
-      setUrls(retained.urls)
-      setBlobs(retained.blobs)
-      setIds(idMap)
-      setReady(true)
-    })()
-
+      held = retainMedia(rows, filenames)
+      setLoaded({ filenames, entries: held })
+    }).catch(error => {
+      if (cancelled) return
+      console.error(error)
+      setLoaded({ filenames, entries: empty })
+    })
     return () => {
       cancelled = true
+      if (held) releaseMedia(held.ids.values())
     }
-  }, [key])
+  }, [filenames])
 
-  useEffect(
-    () => () => {
-      releaseMedia(heldRef.current)
-      heldRef.current = []
-    },
-    [],
-  )
-
-  return { urls, blobs, ids, ready }
+  const current = loaded?.filenames === filenames ? loaded.entries : null
+  return { ...(current ?? empty), ready: !filenames.length || current != null }
 }

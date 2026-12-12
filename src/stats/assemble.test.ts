@@ -148,3 +148,30 @@ describe('assembleStats', () => {
     expect(snapshot.retention[0]?.totalPct).toBeNull()
   })
 })
+
+describe('history boundaries', () => {
+  const now = new Date('2026-08-14T15:00:00')
+
+  it('handles 200,000 reviews and an all-time range starting at now', () => {
+    const entry = log({ reviewedAt: now.getTime(), source: 'custom' })
+    const stats = assembleStats({
+      title: 't', range: 'all', now, cards: [], logs: Array(200_000).fill(entry),
+    })
+    expect(stats.reviews.cumulative.at(-1)).toBe(200_000)
+  })
+
+  it('uses local midnight for bars, caps time and ignores future logs', () => {
+    const stats = assembleStats({
+      title: 't', range: 'month', now, cards: [],
+      logs: [
+        log({ reviewedAt: new Date('2026-08-13T23:59:59').getTime() }),
+        log({ reviewedAt: new Date('2026-08-14T00:00:00').getTime(), durationMs: 80_000 }),
+        log({ reviewedAt: now.getTime() + 1, rating: 1 }),
+      ],
+    })
+    expect(stats.today.reviews).toBe(1)
+    expect(stats.today.durationMs).toBe(60_000)
+    expect(stats.reviews.buckets.slice(-2).map(b => b.total)).toEqual([1, 1])
+    expect(stats.reviewTime.buckets.at(-1)?.total).toBe(60)
+  })
+})

@@ -6,7 +6,6 @@ import type { Deck } from '../db/schema'
 import {
   beginFailedReview,
   countFailedCards,
-  getDailyNewOverride,
   getEffectiveNewLimit,
   setDailyNewOverride,
 } from '../study'
@@ -27,22 +26,20 @@ export function CustomStudyPage() {
     ;(async () => {
       const d = await db.decks.get(deckId)
       if (!alive || !d) return
-      setDeck(d)
       const effective = await getEffectiveNewLimit(deckId, d)
-      const ov = await getDailyNewOverride(deckId)
+      if (!alive) return
+      setDeck(d)
       setNewLimit(effective)
-      setOverrideInput(ov ?? effective)
-      const { count } = await countFailedCards(deckId, days)
-      if (alive) setFailedCount(count)
+      setOverrideInput(effective)
     })()
     return () => {
       alive = false
     }
-  }, [deckId, days])
+  }, [deckId])
 
   useEffect(() => {
     let alive = true
-    countFailedCards(deckId, days).then(({ count }) => {
+    countFailedCards(deckId, days).then(count => {
       if (alive) setFailedCount(count)
     })
     return () => {

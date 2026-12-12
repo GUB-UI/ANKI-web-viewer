@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { extractMediaFilenames } from './mediaRefs'
 import type { Card, Note } from '../db/schema'
 import {
   htmlToPlainText,
   renderCardContent,
+  rewriteMediaUrls,
   stripLeadingRule,
   stripRepeatedFront,
 } from './cardRender'
@@ -62,6 +64,11 @@ describe('stripRepeatedFront', () => {
     expect(stripRepeatedFront(front, back)).toBe(back)
   })
 
+  it('preserves a word or phrase that starts with the front text', () => {
+    expect(stripRepeatedFront('go', 'goes')).toBe('goes')
+    expect(stripRepeatedFront('go', 'go home')).toBe('go home')
+  })
+
   it('keeps an answer that is only the question', () => {
     const front = '<div>extent</div>'
     expect(stripRepeatedFront(front, '<div>extent</div>')).toBe('<div>extent</div>')
@@ -90,6 +97,25 @@ describe('htmlToPlainText', () => {
 })
 
 describe('renderCardContent', () => {
+  it('uses the original ordinal for sparse clozes, including existing imports', () => {
+    const note = {
+      ...makeNote(),
+      fields: { Text: '{{c2::Tokyo}} / {{c3::Osaka}}', 'Back Extra': '' },
+      fieldOrder: ['Text', 'Back Extra'],
+    }
+    const card: Card = {
+      ...makeCard('', ''), front: undefined, back: undefined,
+      cardType: 'cloze', templateOrd: 1, clozeIndex: 3,
+    }
+    const first = renderCardContent(card, note, '')
+    expect(first.frontHtml).toBe('[...] / Osaka')
+    expect(first.backHtml).toBe('<span class="cloze-answer">Tokyo</span> / Osaka')
+    note.fields['Back Extra'] = '都市名'
+    const second = renderCardContent({ ...card, templateOrd: 2 }, note, '')
+    expect(second.frontHtml).toBe('Tokyo / [...]')
+    expect(second.backHtml).toContain('<div class="extra">都市名</div>')
+  })
+
   it('shows the answer once for cards imported with FrontSide baked in', () => {
     const card = makeCard('extent', 'extent<hr id=answer>ある程度まで増える')
     const rendered = renderCardContent(card, makeNote(), '英語::ターゲット')
@@ -108,5 +134,32 @@ describe('renderCardContent', () => {
     expect(rendered.backHtml).toBe('ある程度')
     expect(rendered.frontSounds).toEqual(['front.mp3'])
     expect(rendered.backSounds).toEqual(['back.mp3'])
+  })
+})
+
+describe('answer integrity', () => {
+  it('keeps meaningful plain text prefixes even with spaces', () => {
+    expect(stripRepeatedFront('a', 'apple')).toBe('apple')
+    expect(stripRepeatedFront('東京', '東京都')).toBe('東京都')
+    expect(stripRepeatedFront('New', 'New York')).toBe('New York')
+  })
+
+  it('keeps forward and reverse cards distinct without imported templates', () => {
+    const card: Card = {
+      ...makeCard('', ''),
+      front: undefined,
+      back: undefined,
+      cardType: 'basic-reverse',
+    }
+    expect(renderCardContent(card, makeNote(), '').frontHtml).toBe('extent')
+    card.templateOrd = 1
+    expect(renderCardContent(card, makeNote(), '').frontHtml).toBe('ある程度')
+  })
+
+  it('resolves encoded and unquoted local images', () => {
+    const html = '<img src=one%20two.png>'
+    expect(extractMediaFilenames(html)).toContain('one two.png')
+    const urls = new Map([['one two.png', 'blob:picture']])
+    expect(rewriteMediaUrls(html, urls)).toBe('<img src="blob:picture">')
   })
 })
